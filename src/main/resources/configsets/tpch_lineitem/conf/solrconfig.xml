@@ -18,8 +18,7 @@
 
   <requestHandler name="/select" class="solr.SearchHandler"/>
 
-  <!-- TPC-H Q4 semijoin: tpch_lineitem.l_orderkey -> tpch_orders.o_orderkey -->
-  <valueSourceParser name="date_greater" class="solr.ExpressionValueSourceParser">
-    <str name="expression">$1 > $2 ? 1 : 0</str>
-  </valueSourceParser>
+  <!-- TPC-H Q4 semijoin: tpch_lineitem.l_orderkey -> tpch_orders.o_orderkey; the late-lineitem
+       predicate l_commitdate < l_receiptdate is answered per doc via {!frange l=1}ms(...) over
+       docValues, so no custom value source parser is needed -->
 </config>

@@ -250,7 +250,7 @@ l_receiptdate)` is a semijoin in the same `lineitem -> orders` (M:1) direction `
 | SQL | Solr |
 |---|---|
 | `exists (... l_orderkey = o_orderkey ...)` | `q={!join fromIndex=tpch_lineitem from=l_orderkey to=o_orderkey}...` (or `aijoin`/`jointop`/`joinnum`) |
-| `l_commitdate < l_receiptdate` | `{!frange l=0 incl=false}sub(ms(l_receiptdate),ms(l_commitdate))` as the join's from-query, or `l_late:true` for the `-flag` arms |
+| `l_commitdate < l_receiptdate` | `{!frange l=1}ms(l_receiptdate,l_commitdate)` as the join's from-query, or `l_late:true` for the `-flag` arms |
 | `o_orderdate >= :1 and < :1 + 3 months` | `fq=o_orderdate:[:1 TO :1+3M}` |
 | `group by / order by o_orderpriority`, `count(*)` | `rows=0&facet.field=o_orderpriority&facet.sort=index&facet.limit=-1` |
 

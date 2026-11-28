@@ -18,8 +18,8 @@ import org.apache.solr.common.params.ModifiableSolrParams;
  *     and o_orderdate < date ':1' + 3 month
  *     and exists (select * from lineitem      q={!join fromIndex=tpch_lineitem
  *                 where l_orderkey = o_orderkey          from=l_orderkey to=o_orderkey}
- *                   and l_commitdate &lt; l_receiptdate)   {!frange l=1 u=1}
- *                                                           date_greater(ms(l_receiptdate),ms(l_commitdate))
+ *                   and l_commitdate &lt; l_receiptdate)   {!frange l=1}
+ *                                                           ms(l_receiptdate,l_commitdate)
  *   group by o_orderpriority                  facet.limit=-1, facet.mincount=1
  *   order by o_orderpriority                  facet.sort=index
  * </pre>
@@ -35,15 +35,16 @@ import org.apache.solr.common.params.ModifiableSolrParams;
  */
 record Q4Query(LocalDate date) {
 
-  /** The late-lineitem predicate, as a from-side query over the {@code date_greater} value source
-   *  parser declared in {@code configsets/tpch_lineitem/conf/solrconfig.xml}: {@code l_commitdate <
-   *  l_receiptdate} iff the expression evaluates to exactly 1. */
+  /** The late-lineitem predicate, as a from-side query: the built-in two-arg {@code ms(a,b)} is
+   *  the epoch-millisecond difference {@code a - b} (an exact long subtraction, then one float
+   *  range test per doc -- no expression engine), so {@code l_commitdate < l_receiptdate} iff it
+   *  is at least 1 ms. */
   static final String LATE_LINEITEM =
-      "{!frange l=1 u=1}date_greater(ms("
+      "{!frange l=1}ms("
           + TpchConstants.L_RECEIPTDATE
-          + "),ms("
+          + ","
           + TpchConstants.L_COMMITDATE
-          + "))";
+          + ")";
 
   /** Spec 2.4.4.3: first day of a month drawn uniformly from 1993-01 .. 1997-10. */
   static Q4Query random(Random rnd) {
