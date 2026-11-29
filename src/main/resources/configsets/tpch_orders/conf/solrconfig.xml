@@ -19,4 +19,6 @@
   <requestHandler name="/select" class="solr.SearchHandler"/>
 
   <!-- TPC-H Q4 semijoin: tpch_lineitem.l_orderkey -> tpch_orders.o_orderkey -->
+  <queryParser name="auxIndexJoin" class="org.apache.solr.search.join.AuxIndexJoinQParserPlugin">
+  </queryParser>
 </config>
