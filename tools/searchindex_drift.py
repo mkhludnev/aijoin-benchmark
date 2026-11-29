@@ -9,9 +9,13 @@ two questions those files exist to answer:
 2. Does that cost *drift* as rounds accumulate -- i.e. does repeated commit
    churn make any parser progressively slower?
 
-Every query of a round is taken as is: rounds are meant to be one update
-followed by cold searches on the fresh searcher, so there is no warm steady
-state to separate out. What still needs care is **query difficulty**: the query
+By default every query of a round is taken as is. That suits a run where the
+whole round is cold searches on a fresh post-commit searcher, but it mixes two
+populations when a parser rebuilds lazily: the first queries after a commit pay
+the rebuild and the rest run warm. ``--split-cold`` separates them instead of
+reporting one distribution over the mixture -- see the flag's help.
+
+What still needs care is **query difficulty**: the query
 set is seeded per round (``RANDOM_SEED + round``), so it is identical across
 parsers *within* a round but different *between* rounds. A round of harder
 queries lifts every parser at once, which a naive trend line reads as drift.
@@ -26,6 +30,7 @@ Usage:
     tools/searchindex_drift.py reports/<run>         # CSVs of that run folder
     tools/searchindex_drift.py reports/<run>/searchindex-results-*.csv
     tools/searchindex_drift.py --per-round           # also dump the round table
+    tools/searchindex_drift.py --split-cold          # steady vs post-commit table
     tools/searchindex_drift.py --metric wall_ms --from-round 5
 """
 
@@ -144,6 +149,17 @@ def main(argv=None):
         help="first round included in the drift fit (default 2; round 1 is the JVM/cache cold start)",
     )
     ap.add_argument("--per-round", action="store_true", help="dump the per-round median table")
+    ap.add_argument(
+        "--split-cold",
+        nargs="?",
+        type=int,
+        const=0,
+        metavar="N",
+        default=None,
+        help="replace the all-queries cost table with a steady vs post-commit split: the first N "
+        "queries of every round are the post-commit window (default: the run's concurrency, since "
+        "that many queries reach a freshly opened searcher first)",
+    )
     args = ap.parse_args(argv)
 
     paths = resolve_paths(args.files)
@@ -196,22 +212,75 @@ def main(argv=None):
 
     # ------------------------------------------------------------------ report
     width = max(len(p) for p in parsers)
+    queries_per_round = max(q[0] for rd in common for q in runs[parsers[0]][rd]) + 1
+    cold_n = None
+    if args.split_cold is not None:
+        cold_n = args.split_cold or concurrency
+        if cold_n >= queries_per_round:
+            ap.error(
+                f"--split-cold={cold_n} needs at least one steady query; rounds have {queries_per_round}"
+            )
     print(f"searchindex drift report -- metric={args.metric}, concurrency={concurrency}")
-    print(f"rounds {common[0]}..{common[-1]} x {len(runs[parsers[0]][common[0]])} queries, all counted")
+    print(f"rounds {common[0]}..{common[-1]} x {queries_per_round} queries, "
+          + ("all counted" if cold_n is None else "steady vs post-commit split"))
     print(f"numFound disagreements across parsers: {mismatch}" if len(parsers) > 1 else "")
 
-    print("\n== cost after update (all queries, rounds >= %d) ==" % args.from_round)
-    print(f"{'parser':{width}}  {'p50':>8} {'p90':>8} {'p95':>8} {'p99':>8} {'max':>8}   vs fastest")
-    all_vals = {p: [v for rd in fit_rounds for v in per_round[p][rd]] for p in parsers}
-    fastest = min(parsers, key=lambda p: median(all_vals[p]))
-    for p in sorted(parsers, key=lambda p: median(all_vals[p])):
-        vals = all_vals[p]
-        base = median(all_vals[fastest])
-        ratio = f"{median(vals) / base:6.1f}x" if base else "   n/a"
+    if args.split_cold is None:
+        print("\n== cost after update (all queries, rounds >= %d) ==" % args.from_round)
+        print(f"{'parser':{width}}  {'p50':>8} {'p90':>8} {'p95':>8} {'p99':>8} {'max':>8}   vs fastest")
+        all_vals = {p: [v for rd in fit_rounds for v in per_round[p][rd]] for p in parsers}
+        fastest = min(parsers, key=lambda p: median(all_vals[p]))
+        for p in sorted(parsers, key=lambda p: median(all_vals[p])):
+            vals = all_vals[p]
+            base = median(all_vals[fastest])
+            ratio = f"{median(vals) / base:6.1f}x" if base else "   n/a"
+            print(
+                f"{p:{width}}  {median(vals):8.0f} {pct(vals,.90):8.0f} {pct(vals,.95):8.0f} "
+                f"{pct(vals,.99):8.0f} {max(vals):8.0f}   {ratio}"
+            )
+    else:
+        # The first queries of a round land on the searcher a commit just opened and pay whatever
+        # that parser rebuilds lazily; the rest of the round runs warm. One distribution over the
+        # mixture hides both numbers, and `max` is not a summary: for an arm that does not rebuild,
+        # the max is an ordinary query while for a lazily-built one it is the rebuild.
+        cold_all = {
+            p: [q[metric_idx] for rd in fit_rounds for q in runs[p][rd] if q[0] < cold_n] for p in parsers
+        }
+        steady_all = {
+            p: [q[metric_idx] for rd in fit_rounds for q in runs[p][rd] if q[0] >= cold_n] for p in parsers
+        }
+        if any(not cold_all[p] or not steady_all[p] for p in parsers):
+            ap.error(f"--split-cold={cold_n} leaves an empty window; check which queries failed")
+
+        def cold_ratio(p):
+            steady_med = median(steady_all[p])
+            return median(cold_all[p]) / steady_med if steady_med else float("inf")
+
+        label = "QTime" if args.metric == "qtime_ms" else "wall time"
+        print(f"\n== steady state vs post-commit, rounds {fit_rounds[0]}..{fit_rounds[-1]} ==")
+        print(f"   post-commit = the first {cold_n} of {queries_per_round} queries in each round, on the"
+              " fresh searcher a commit opens;")
+        print(f"   steady = the other {queries_per_round - cold_n}; round 1 is excluded (no commit precedes it)")
         print(
-            f"{p:{width}}  {median(vals):8.0f} {pct(vals,.90):8.0f} {pct(vals,.95):8.0f} "
-            f"{pct(vals,.99):8.0f} {max(vals):8.0f}   {ratio}"
+            f"{'arm':{width}}  {'steady p50':>10} {'p90':>6} {'max':>7} | "
+            f"{'post-commit median [min-max]':>29} | {'cold/steady':>11} | {'share of ' + label:>12}"
         )
+        for p in sorted(parsers, key=cold_ratio, reverse=True):
+            s, c = steady_all[p], cold_all[p]
+            steady_med, cold_med = median(s), median(c)
+            ratio = f"{cold_med / steady_med:.1f}x" if steady_med else "n/a"
+            share = 100 * sum(c) / (sum(s) + sum(c)) if (sum(s) + sum(c)) else float("nan")
+            cold_cell = f"{cold_med:.0f} [{min(c)}-{max(c)}]"
+            print(
+                f"{p:{width}}  {steady_med:10.0f} {pct(s,.9):6.0f} {max(s):7.0f} | "
+                f"{cold_cell:>29} | {ratio:>11} | {share:11.0f}%"
+            )
+        print(
+            f"\n   n per arm: cold={len(cold_all[parsers[0]])}, steady={len(steady_all[parsers[0]])}"
+            " (cold reported as median [min-max])"
+        )
+        if cold_n == 1:
+            print("   the rebuild occasionally spills past the first query; --split-cold 2 checks that")
 
     print("\n== drift across rounds %d..%d (median per round) ==" % (fit_rounds[0], fit_rounds[-1]))
     print(

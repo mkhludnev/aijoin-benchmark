@@ -196,10 +196,20 @@ what each arm costs right after an update, and whether that cost *drifts* as com
 ```
 tools/searchindex_drift.py                                        # newest run under reports/
 tools/searchindex_drift.py reports/<run> --from-round 11 --per-round
+tools/searchindex_drift.py reports/<run> --split-cold              # steady vs post-commit
 tools/searchindex_drift.py --metric wall_ms reports/<run>/searchindex-results-*.csv
 ```
 
-Every query of a round counts; there is no cold/steady split. What it does correct for is **query
+Every query of a round counts by default: the round is taken as one distribution, which suits a run
+whose whole round lands on the fresh post-commit searcher. `--split-cold` instead separates the
+first `N` queries of every round (default: the run's concurrency -- the ones that reach the freshly
+opened searcher first and pay a lazy rebuild) from the rest, and prints steady p50/p90/max, the
+post-commit median and range, their ratio, and the post-commit share of the round's time. Round 1
+is excluded there, since no commit precedes it. Mixing the two populations into a single table
+otherwise makes `max` mean different things per arm: the rebuild for a lazily-built join, an
+ordinary query for the others.
+
+What the tool does correct for in either mode is **query
 difficulty**: queries are seeded per round, so a hard round lifts every arm at once and a naive
 trend line reads that as drift. The trend is therefore reported twice: raw, and normalised by the
 *other* arms' medians for the same round (leave-one-out geometric mean). What survives the
