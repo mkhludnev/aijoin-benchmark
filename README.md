@@ -224,25 +224,29 @@ extended to all arms and all rounds.
 ### Single-sku lookups
 
 `searchSingleSku` answers the narrowest version of the join: one sku, one product. Each iteration
-draws a random sku id and asks both parsers for the product it points to, on the same id, with the
-arm order shuffled per iteration:
+draws a random sku id and asks every selected parser for the product it points to, on the same id,
+with the arm order shuffled per iteration:
 
 ```
-./gradlew searchSingleSku -Pargs="--solr-url=<solrUrl> --query-count=100 [--warmup=<n>] [--seed=<long>]"
+./gradlew searchSingleSku -Pargs="--solr-url=<solrUrl> --parsers=aijoin,joinglob --query-count=100 [--warmup=<n>] [--seed=<long>]"
 ```
 
-- `{!aijoin}` asks `products` with `{!auxIndexJoin cache=false fromIndex=skus from=PRODUCT_ID_FK
-  to=ID}ID:S...` -- the from-side filter matches exactly one sku, so the join index is read at one
-  child docid.
-- `{!globalOrdinalsJoin}` asks the co-located `products_skus` with `{!globalOrdinalsJoin cache=false
-  score=none joinField=PRODUCT_ID_FK which='brand:[* TO *]' }ID:S...` -- the product-side filter is
+`--parsers` takes any subset of `join`, `aijoin`, `joinnum`, `jointop`, `joinglob` (default
+`aijoin,joinglob`), in the order given; the from-side filter is always the one sku id:
+
+- `join`, `jointop`, `joinnum` and `aijoin` ask `products` with the project's usual local params --
+  `{!join score=none ...}`, the `method=topLevelDV` variant, the `..._NUM` key pair, and
+  `{!auxIndexJoin ...}` -- so the from-side filter matches exactly one sku in `skus`.
+- `joinglob` asks the co-located `products_skus` with `{!globalOrdinalsJoin cache=false score=none
+  joinField=PRODUCT_ID_FK which='brand:[* TO *]' }ID:S...`; the product-side filter is
   deliberately non-restrictive (every product has a brand), so it excludes nothing and the join
   alone decides.
 
 There are no writes and no commits, so the only one-time cost is the first query per arm; the
-summary prints it separately from the percentiles. Both arms must return `numFound=1`, and the
-summary counts disagreements over the paired queries. Each run lands in
-`reports/<yyMMdd-HHmm>-single-sku-<queryCount>/` with one standard per-query CSV per arm,
+summary prints it on its own line and in the comparison table, separately from the percentiles.
+Every arm must return `numFound=1`, and the summary counts disagreements against the first usable
+arm over the paired queries. Each run lands in
+`reports/<yyMMdd-HHmm>-single-sku-<parsers>-<queryCount>/` with one standard per-query CSV per arm,
 `sku-ids.txt` (iteration to id) and `args.txt`.
 
 ### Measuring pruning efficiency

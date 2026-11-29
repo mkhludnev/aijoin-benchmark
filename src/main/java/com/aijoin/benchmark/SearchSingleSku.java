@@ -19,51 +19,58 @@ import org.apache.solr.common.params.CommonParams;
 import org.apache.solr.common.params.ModifiableSolrParams;
 
 /**
- * Measures one-sku lookups: every iteration draws a random sku id and asks both parsers for the
- * product that sku points to.
+ * Measures one-sku lookups: every iteration draws a random sku id and asks each selected parser for
+ * the product that sku points to. The supported arms mirror {@link Searcher#localParams}:
  *
  * <ul>
  *   <li>{@code aijoin} asks {@code products} with {@code {!auxIndexJoin cache=false
  *       fromIndex=skus from=PRODUCT_ID_FK to=ID}ID:S...} -- the from-side filter matches exactly
  *       one sku, so the join index is read at one child docid.
- *   <li>{@code joinglob} asks the co-located {@code products_skus} with {@code {!globalOrdinalsJoin
- *       cache=false score=none joinField=PRODUCT_ID_FK which='brand:[* TO *]' }ID:S...} -- a
- *       deliberately non-restrictive product-side filter: every product has a brand, so it selects
- *       all products and leaves the join alone to decide.
+ *   <li>{@code join} and {@code jointop} ask {@code products} with the same query through the
+ *       basic join (string keys) and its top-level-docValues variant.
+ *   <li>{@code joinnum} asks {@code products} with the same join on the numeric key mirror; the
+ *       from-side filter is still the sku's string id.
+ *   <li>{@code joinglob} asks the co-located {@code products_skus} with {@code
+ *       {!globalOrdinalsJoin cache=false score=none joinField=PRODUCT_ID_FK which='brand:[* TO
+ *       *]' }ID:S...} -- a deliberately non-restrictive product-side filter: every product has a
+ *       brand, so it selects all products and leaves the join alone to decide.
  * </ul>
  *
- * <p>Both arms run on the same id, so every iteration is a paired comparison; the order is shuffled
- * per iteration from a fixed seed, so neither arm is always first on a fresh searcher. There are no
- * writes and no commits: the only one-time cost is the first query, which is why it is printed
+ * <p>All selected arms run on the same id, so every iteration is a paired comparison; the order is
+ * shuffled per iteration from a fixed seed, so no arm is always first on a fresh searcher. There are
+ * no writes and no commits: the only one-time cost is the first query, which is why it is printed
  * separately (with {@code --warmup=0} it carries {@code {!aijoin}}'s lazy join-index build and
  * {@code {!globalOrdinalsJoin}}'s ordinal-map build).
  *
  * <p>Ids are drawn from {@code RANDOM_SEED}, so two runs with the same {@code --seed} and {@code
  * --query-count} execute the same ids. Each run writes its own folder, {@code
- * reports/<yyMMdd-HHmm>-single-sku-<queryCount>}, holding one CSV per arm (the standard per-query
- * format, {@code round} always 1), {@code sku-ids.txt} (the id behind each iteration) and {@code
- * args.txt}.
+ * reports/<yyMMdd-HHmm>-single-sku-<parsers>-<queryCount>}, holding one CSV per arm (the standard
+ * per-query format, {@code round} always 1), {@code sku-ids.txt} (the id behind each iteration) and
+ * {@code args.txt}.
  *
  * <p>Usage:
  *
  * <pre>
- *   searchSingleSku --solr-url=&lt;solrBaseUrl&gt; [--query-count=&lt;n&gt;] [--warmup=&lt;n&gt;]
- *                   [--seed=&lt;long&gt;]
+ *   searchSingleSku --solr-url=&lt;solrBaseUrl&gt; [--parsers=&lt;join,aijoin,joinnum,jointop,joinglob&gt;]
+ *                   [--query-count=&lt;n&gt;] [--warmup=&lt;n&gt;] [--seed=&lt;long&gt;]
  * </pre>
  */
 public class SearchSingleSku {
 
-  private static final String AIJOIN = "aijoin";
-  private static final String JOINGLOB = "joinglob";
-  private static final List<String> ARMS = List.of(AIJOIN, JOINGLOB);
+  private static final List<String> ALL_ARMS =
+      List.of("join", "aijoin", "joinnum", "jointop", "joinglob");
+  private static final List<String> DEFAULT_ARMS = List.of("aijoin", "joinglob");
 
   /** The product-side filter of the global-ordinals arm: matches every product, restricts nothing. */
   private static final String ANY_PRODUCT = Constants.BRAND + ":[* TO *]";
 
   private static final String USAGE =
-      "Usage: searchSingleSku --solr-url=<solrBaseUrl> [--query-count=<n>] [--warmup=<n>] [--seed=<long>]";
+      "Usage: searchSingleSku --solr-url=<solrBaseUrl>"
+          + " [--parsers=<join,aijoin,joinnum,jointop,joinglob>] [--query-count=<n>]"
+          + " [--warmup=<n>] [--seed=<long>]";
 
-  private static final Set<String> OPTIONS = Set.of("solr-url", "query-count", "warmup", "seed");
+  private static final Set<String> OPTIONS =
+      Set.of("solr-url", "parsers", "query-count", "warmup", "seed");
 
   public static void main(String[] args) throws Exception {
     Map<String, String> opts = parseOptions(args);
@@ -78,13 +85,20 @@ public class SearchSingleSku {
     if (queryCount < 1 || warmup < 0) {
       throw new IllegalArgumentException("queryCount must be >= 1; warmup must be >= 0");
     }
+    List<String> arms = parseArms(opts.getOrDefault("parsers", String.join(",", DEFAULT_ARMS)));
+    if (arms == null) {
+      System.err.println(USAGE);
+      System.exit(1);
+    }
 
     Path reportDir =
         Path.of(
             "reports",
             String.format(
-                "%s-single-sku-%d",
-                LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyMMdd-HHmm")), queryCount));
+                "%s-single-sku-%s-%d",
+                LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyMMdd-HHmm")),
+                String.join("_", arms),
+                queryCount));
     Files.createDirectories(reportDir);
     Files.writeString(reportDir.resolve("args.txt"), String.join(" ", args) + System.lineSeparator());
     System.out.println("Writing reports to " + reportDir);
@@ -94,28 +108,28 @@ public class SearchSingleSku {
       Random armOrder = new Random(seed + 1);
 
       if (warmup > 0) {
-        System.out.printf("Warming up: %d skus x %d arms (results discarded)...%n", warmup, ARMS.size());
+        System.out.printf("Warming up: %d skus x %d parsers (results discarded)...%n", warmup,
+            arms.size());
         for (int i = 0; i < warmup; i++) {
           String skuId = nextSkuId(ids);
-          for (String arm : ARMS) {
+          for (String arm : arms) {
             runOne(client, arm, -1, skuId);
           }
         }
       }
 
       Map<String, Searcher.Result[]> results = new HashMap<>();
-      for (String arm : ARMS) {
+      for (String arm : arms) {
         results.put(arm, new Searcher.Result[queryCount]);
       }
       List<String> skuIds = new ArrayList<>(queryCount);
       System.out.printf(
-          "Running %d random skus through {!auxIndexJoin} and {!globalOrdinalsJoin} (seed %d)...%n",
-          queryCount, seed);
+          "Running %d random skus through %s (seed %d)...%n", queryCount, arms, seed);
       long startNanos = System.nanoTime();
       for (int i = 0; i < queryCount; i++) {
         String skuId = nextSkuId(ids);
         skuIds.add(skuId);
-        List<String> order = new ArrayList<>(ARMS);
+        List<String> order = new ArrayList<>(arms);
         Collections.shuffle(order, armOrder);
         for (String arm : order) {
           results.get(arm)[i] = runOne(client, arm, i, skuId);
@@ -123,21 +137,21 @@ public class SearchSingleSku {
       }
       double elapsedSec = (System.nanoTime() - startNanos) / 1e9;
       System.out.printf("Wall clock: %.1fs (%.2f queries/s, %d queries)%n",
-          elapsedSec, 2.0 * queryCount / elapsedSec, 2 * queryCount);
+          elapsedSec, (double) arms.size() * queryCount / elapsedSec, arms.size() * queryCount);
       // the CSV rows are indexed by iteration; this maps an iteration back to the sku it asked for
       Files.write(reportDir.resolve("sku-ids.txt"), skuIds);
 
       Map<String, Path> csvs = new HashMap<>();
-      for (String arm : ARMS) {
+      for (String arm : arms) {
         Path csv = reportDir.resolve("singlesku-results-" + arm + ".csv");
         Searcher.writeCsv(csv, 1, results.get(arm), false);
         csvs.put(arm, csv);
       }
 
-      for (String arm : ARMS) {
+      for (String arm : arms) {
         printArm(arm, results.get(arm), csvs.get(arm), warmup);
       }
-      printComparison(results);
+      printComparison(arms, results);
     }
     System.out.println("Single-sku benchmark complete.");
   }
@@ -148,22 +162,28 @@ public class SearchSingleSku {
   }
 
   /**
-   * One arm's query for one sku, as issued: the two arms differ in parser, collection, and the
-   * product-side filter, everything else is identical.
+   * One arm's query for one sku, as issued: the arms differ in parser, collection, join key and
+   * product-side filter; the from-side filter is the same single sku id in every case.
    */
   private static String query(String arm, String skuId) {
     String fromFilter = Constants.SKU_ID + ":" + skuId;
+    String strKeys =
+        " fromIndex=" + Constants.SKUS_COLLECTION
+            + " from=" + Constants.PRODUCT_ID_FK
+            + " to=" + Constants.PRODUCT_ID;
     return switch (arm) {
-      case AIJOIN ->
-          "{!auxIndexJoin cache=false fromIndex="
-              + Constants.SKUS_COLLECTION
-              + " from="
-              + Constants.PRODUCT_ID_FK
-              + " to="
-              + Constants.PRODUCT_ID
+      case "join" -> "{!join cache=false score=none" + strKeys + "}" + fromFilter;
+      case "jointop" ->
+          "{!join cache=false score=none method=topLevelDV" + strKeys + "}" + fromFilter;
+      case "joinnum" ->
+          "{!join cache=false score=none"
+              + " fromIndex=" + Constants.SKUS_COLLECTION
+              + " from=" + Constants.PRODUCT_ID_FK_NUM
+              + " to=" + Constants.PRODUCT_ID_NUM
               + "}"
               + fromFilter;
-      case JOINGLOB ->
+      case "aijoin" -> "{!auxIndexJoin cache=false" + strKeys + "}" + fromFilter;
+      case "joinglob" ->
           "{!globalOrdinalsJoin cache=false score=none joinField="
               + Constants.PRODUCT_ID_FK
               + " which='"
@@ -175,11 +195,7 @@ public class SearchSingleSku {
   }
 
   private static String collection(String arm) {
-    return switch (arm) {
-      case AIJOIN -> Constants.PRODUCTS_COLLECTION;
-      case JOINGLOB -> Constants.PRODSKUS_COLLECTION;
-      default -> throw new IllegalArgumentException("unknown arm: " + arm);
-    };
+    return "joinglob".equals(arm) ? Constants.PRODSKUS_COLLECTION : Constants.PRODUCTS_COLLECTION;
   }
 
   private static Searcher.Result runOne(
@@ -255,38 +271,81 @@ public class SearchSingleSku {
     return results.length > 0 && results[0].qTimeMs() >= 0 ? results[0].qTimeMs() : -1;
   }
 
-  private static void printComparison(Map<String, Searcher.Result[]> results) {
-    int[] aijoin = Arrays.stream(results.get(AIJOIN)).filter(r -> r.error() == null)
-        .mapToInt(Searcher.Result::qTimeMs).sorted().toArray();
-    int[] glob = Arrays.stream(results.get(JOINGLOB)).filter(r -> r.error() == null)
-        .mapToInt(Searcher.Result::qTimeMs).sorted().toArray();
-    long mismatches =
-        Arrays.stream(results.get(AIJOIN))
-            .filter(r -> r.error() == null)
-            .filter(r -> {
-              Searcher.Result other = results.get(JOINGLOB)[r.index()];
-              return other.error() == null && other.numFound() != r.numFound();
-            })
-            .count();
-
+  private static void printComparison(List<String> arms, Map<String, Searcher.Result[]> results) {
     System.out.println();
     System.out.println("==== single-sku summary ====");
-    if (aijoin.length == 0 || glob.length == 0) {
-      System.out.println("too few successful queries to compare");
+
+    // sorted QTimes per arm; arms whose every query failed drop out of the comparison
+    Map<String, int[]> qTimesByArm = new HashMap<>();
+    for (String arm : arms) {
+      int[] qTimes =
+          Arrays.stream(results.get(arm))
+              .filter(r -> r.error() == null)
+              .mapToInt(Searcher.Result::qTimeMs)
+              .sorted()
+              .toArray();
+      if (qTimes.length > 0) {
+        qTimesByArm.put(arm, qTimes);
+      }
+    }
+    if (qTimesByArm.isEmpty()) {
+      System.out.println("no successful queries to compare");
       return;
     }
-    int aijoinP50 = percentile(aijoin, 50);
-    int globP50 = percentile(glob, 50);
-    System.out.printf("p50          : aijoin %d ms, joinglob %d ms%n", aijoinP50, globP50);
-    System.out.printf("first measured: aijoin %d ms, joinglob %d ms%n",
-        firstMeasured(results.get(AIJOIN)), firstMeasured(results.get(JOINGLOB)));
-    if (aijoinP50 > 0 && globP50 > 0) {
-      double ratio = (double) Math.max(aijoinP50, globP50) / Math.min(aijoinP50, globP50);
-      System.out.printf("p50 ratio    : %s is %.1fx faster%n",
-          aijoinP50 <= globP50 ? "aijoin" : "joinglob", ratio);
+    int fastest =
+        qTimesByArm.keySet().stream()
+            .mapToInt(a -> percentile(qTimesByArm.get(a), 50))
+            .min()
+            .orElseThrow();
+    int width = arms.stream().mapToInt(String::length).max().orElse(4);
+
+    String armFormat = "%-" + width + "s";
+    System.out.printf(armFormat + "  %7s %7s %7s %9s  %9s%n", "arm", "p50", "p90", "p99", "first",
+        "vs fastest");
+    for (String arm : arms) {
+      if (!qTimesByArm.containsKey(arm)) {
+        System.out.printf(armFormat + "  %7s%n", arm, "(all failed)");
+        continue;
+      }
+      int[] q = qTimesByArm.get(arm);
+      int med = percentile(q, 50);
+      String ratio;
+      if (med == fastest) {
+        ratio = "---";
+      } else if (fastest <= 0) {
+        ratio = String.format("+%d ms", med); // sub-millisecond baseline: a ratio says nothing
+      } else {
+        ratio = String.format("%.1fx", (double) med / fastest);
+      }
+      System.out.printf(armFormat + "  %7d %7d %7d %9d  %9s%n", arm, med, percentile(q, 90),
+          percentile(q, 99), firstMeasured(results.get(arm)), ratio);
     }
-    System.out.printf("numFound     : %d disagreements over %d paired queries%n",
-        mismatches, aijoin.length);
+
+    // numFound must agree on every iteration: the whole comparison rests on it
+    String reference = arms.stream().filter(qTimesByArm::containsKey).findFirst().orElseThrow();
+    long mismatches = 0;
+    long compared = 0;
+    for (String arm : arms) {
+      if (arm.equals(reference) || !qTimesByArm.containsKey(arm)) {
+        continue;
+      }
+      for (Searcher.Result r : results.get(reference)) {
+        Searcher.Result other = results.get(arm)[r.index()];
+        if (r.error() != null || other.error() != null) {
+          continue;
+        }
+        compared++;
+        if (other.numFound() != r.numFound()) {
+          mismatches++;
+        }
+      }
+    }
+    if (compared == 0) {
+      System.out.println("numFound     : no cross-arm comparison (one usable parser)");
+    } else {
+      System.out.printf("numFound     : %d disagreements over %d paired queries vs %s%n",
+          mismatches, compared, reference);
+    }
   }
 
   private static int percentile(int[] sorted, int p) {
@@ -297,6 +356,27 @@ public class SearchSingleSku {
   private static long percentile(long[] sorted, int p) {
     int idx = Math.min(sorted.length - 1, Math.max(0, (int) Math.ceil(p / 100.0 * sorted.length) - 1));
     return sorted[idx];
+  }
+
+  /** Parses {@code --parsers}: a comma-separated subset of the supported arms, in the given order. */
+  private static List<String> parseArms(String value) {
+    List<String> arms = new ArrayList<>();
+    for (String arm : value.split(",")) {
+      if (!ALL_ARMS.contains(arm)) {
+        System.err.println("Unknown parser '" + arm + "'; supported: " + String.join(",", ALL_ARMS));
+        return null;
+      }
+      if (arms.contains(arm)) {
+        System.err.println("Duplicate parser: " + arm);
+        return null;
+      }
+      arms.add(arm);
+    }
+    if (arms.isEmpty()) {
+      System.err.println("--parsers must name at least one of: " + String.join(",", ALL_ARMS));
+      return null;
+    }
+    return arms;
   }
 
   /** Parses {@code --name=value} and {@code --name value}; returns null on anything unexpected. */

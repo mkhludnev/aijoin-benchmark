@@ -64,7 +64,7 @@ tasks.register('searchThenIndex', JavaExec) {
 
 tasks.register('searchSingleSku', JavaExec) {
     group = 'aijoin-benchmark'
-    description = 'Runs one random sku id per iteration through {!aijoin} and {!globalOrdinalsJoin} (pass -Pargs="--solr-url=<solrUrl> [--query-count=<n>] [--warmup=<n>] [--seed=<long>]")'
+    description = 'Runs one random sku id per iteration through the selected parsers (pass -Pargs="--solr-url=<solrUrl> [--parsers=<join,aijoin,joinnum,jointop,joinglob>] [--query-count=<n>] [--warmup=<n>] [--seed=<long>]")'
     classpath = sourceSets.main.runtimeClasspath
     mainClass = 'com.aijoin.benchmark.SearchSingleSku'
     args = appArgs
