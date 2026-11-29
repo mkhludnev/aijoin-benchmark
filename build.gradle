@@ -62,6 +62,15 @@ tasks.register('searchThenIndex', JavaExec) {
     standardOutput = System.out
 }
 
+tasks.register('searchSingleSku', JavaExec) {
+    group = 'aijoin-benchmark'
+    description = 'Runs one random sku id per iteration through {!aijoin} and {!globalOrdinalsJoin} (pass -Pargs="--solr-url=<solrUrl> [--query-count=<n>] [--warmup=<n>] [--seed=<long>]")'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'com.aijoin.benchmark.SearchSingleSku'
+    args = appArgs
+    standardOutput = System.out
+}
+
 tasks.register('tpchSetupCollections', JavaExec) {
     group = 'aijoin-benchmark'
     description = 'Creates the TPC-H Q4 tpch_orders/tpch_lineitem collections (pass -Pargs="<solrUrl>")'

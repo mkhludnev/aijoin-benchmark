@@ -82,6 +82,7 @@ bin/solr start -c -a "-Dsolr.searchThreads=4"
 ./gradlew search           -Pargs="http://localhost:8983/solr aijoin 500 1"
 ./gradlew search           -Pargs="compare results-join-c1.csv results-aijoin-c1.csv"
 ./gradlew searchThenIndex -Pargs="--solr-url=http://localhost:8983/solr --parsers=join,aijoin,joinnum,joinglob --query-count=100 --concurrency=4 --repeat=55"
+./gradlew searchSingleSku -Pargs="--solr-url=http://localhost:8983/solr --query-count=100"
 ```
 
 `setupCollections` uploads the `products`/`skus` configsets and creates `products`, `skus` and
@@ -219,6 +220,30 @@ Trends are an OLS slope in %/round over the per-round medians, plus a Spearman r
 the z-scores are a normal approximation that treats rounds as independent, so read `|z| < 3` as
 weak. It also checks `numFound` query-for-query across every file it loads -- the `compare` check,
 extended to all arms and all rounds.
+
+### Single-sku lookups
+
+`searchSingleSku` answers the narrowest version of the join: one sku, one product. Each iteration
+draws a random sku id and asks both parsers for the product it points to, on the same id, with the
+arm order shuffled per iteration:
+
+```
+./gradlew searchSingleSku -Pargs="--solr-url=<solrUrl> --query-count=100 [--warmup=<n>] [--seed=<long>]"
+```
+
+- `{!aijoin}` asks `products` with `{!auxIndexJoin cache=false fromIndex=skus from=PRODUCT_ID_FK
+  to=ID}ID:S...` -- the from-side filter matches exactly one sku, so the join index is read at one
+  child docid.
+- `{!globalOrdinalsJoin}` asks the co-located `products_skus` with `{!globalOrdinalsJoin cache=false
+  score=none joinField=PRODUCT_ID_FK which='brand:[* TO *]' }ID:S...` -- the product-side filter is
+  deliberately non-restrictive (every product has a brand), so it excludes nothing and the join
+  alone decides.
+
+There are no writes and no commits, so the only one-time cost is the first query per arm; the
+summary prints it separately from the percentiles. Both arms must return `numFound=1`, and the
+summary counts disagreements over the paired queries. Each run lands in
+`reports/<yyMMdd-HHmm>-single-sku-<queryCount>/` with one standard per-query CSV per arm,
+`sku-ids.txt` (iteration to id) and `args.txt`.
 
 ### Measuring pruning efficiency
 
